@@ -1,5 +1,14 @@
 import { OpenRouter } from '@openrouter/sdk';
+import { tool } from '@openrouter/sdk/lib/tool.js';
+import { stepCountIs } from '@openrouter/sdk/lib/stop-conditions.js';
+import type { Tool } from '@openrouter/sdk/lib/tool-types.js';
+import type { StreamableOutputItem } from '@openrouter/sdk/lib/stream-transformers.js';
 import { EventEmitter } from 'eventemitter3';
+import { z } from 'zod';
+
+// Re-export for consumers
+export { tool };
+export type { Tool, StreamableOutputItem };
 
 // Message types
 export interface Message {
@@ -7,23 +16,17 @@ export interface Message {
   content: string;
 }
 
-// Tool definition
-export interface ToolDef {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-  execute: (args: Record<string, unknown>) => Promise<unknown>;
-}
-
-// Agent events
+// Agent events for hooks (items-based streaming model)
 export interface AgentEvents {
   'message:user': (message: Message) => void;
   'message:assistant': (message: Message) => void;
+  'item:update': (item: StreamableOutputItem) => void;  // Replace items by their ID
   'stream:start': () => void;
   'stream:delta': (delta: string, accumulated: string) => void;
   'stream:end': (fullText: string) => void;
   'tool:call': (name: string, args: unknown) => void;
   'tool:result': (name: string, result: unknown) => void;
+  'reasoning:update': (text: string) => void;
   'error': (error: Error) => void;
   'thinking:start': () => void;
   'thinking:end': () => void;
@@ -34,13 +37,14 @@ export interface AgentConfig {
   apiKey: string;
   model?: string;
   instructions?: string;
-  tools?: ToolDef[];
+  tools?: Tool<z.ZodTypeAny, z.ZodTypeAny>[];
   maxSteps?: number;
 }
 
+// The Agent class — runs independently of any UI
 export class Agent extends EventEmitter<AgentEvents> {
   private client: OpenRouter;
-  private messages: Array<Record<string, unknown>> = [];
+  private messages: Message[] = [];
   private config: Required<Omit<AgentConfig, 'apiKey'>> & { apiKey: string };
 
   constructor(config: AgentConfig) {
@@ -56,9 +60,7 @@ export class Agent extends EventEmitter<AgentEvents> {
   }
 
   getMessages(): Message[] {
-    return this.messages
-      .filter((m) => m.role === 'user' || m.role === 'assistant')
-      .map((m) => ({ role: m.role as 'user' | 'assistant', content: String(m.content ?? '') }));
+    return [...this.messages];
   }
 
   clearHistory(): void {
@@ -69,110 +71,77 @@ export class Agent extends EventEmitter<AgentEvents> {
     this.config.instructions = instructions;
   }
 
-  addTool(tool: ToolDef): void {
-    this.config.tools.push(tool);
+  addTool(newTool: Tool<z.ZodTypeAny, z.ZodTypeAny>): void {
+    this.config.tools.push(newTool);
   }
 
-  private allMessages() {
-    return [{ role: 'system', content: this.config.instructions }, ...this.messages];
-  }
-
-  private toolsSchema() {
-    if (!this.config.tools.length) return undefined;
-    return this.config.tools.map((t) => ({
-      type: 'function' as const,
-      function: { name: t.name, description: t.description, parameters: t.parameters },
-    }));
-  }
-
-  // Send with streaming + agentic tool loop
+  // Send with items-based streaming (replace items by ID, don't accumulate)
   async send(content: string): Promise<string> {
-    this.messages.push({ role: 'user', content });
-    this.emit('message:user', { role: 'user', content });
+    const userMessage: Message = { role: 'user', content };
+    this.messages.push(userMessage);
+    this.emit('message:user', userMessage);
     this.emit('thinking:start');
-    this.emit('stream:start');
-
-    let fullText = '';
-    let steps = 0;
 
     try {
-      while (steps < this.config.maxSteps) {
-        steps++;
-        const tools = this.toolsSchema();
+      const result = this.client.callModel({
+        model: this.config.model,
+        instructions: this.config.instructions,
+        input: this.messages.map((m) => ({ role: m.role, content: m.content })),
+        tools: this.config.tools.length > 0 ? this.config.tools : undefined,
+        stopWhen: stepCountIs(this.config.maxSteps),
+      });
 
-        const response = await this.client.chat.send({
-          chatRequest: {
-            model: this.config.model,
-            messages: this.allMessages() as any,
-            ...(tools ? { tools, tool_choice: 'auto' } : {}),
-            stream: true,
-          },
-        });
+      this.emit('stream:start');
+      let fullText = '';
 
-        // EventStream response
-        let accumulated = '';
-        const toolCalls: Array<{ id: string; name: string; args: string }> = [];
+      // Items-based streaming: each item emitted with same ID, replace by ID not accumulate
+      for await (const item of result.getItemsStream()) {
+        this.emit('item:update', item);
 
-        if (Symbol.asyncIterator in (response as any)) {
-          for await (const chunk of response as any) {
-            const delta = chunk?.data?.choices?.[0]?.delta ?? chunk?.choices?.[0]?.delta;
-            if (!delta) continue;
-
-            if (delta.content) {
-              accumulated += delta.content;
-              this.emit('stream:delta', delta.content, accumulated);
-            }
-
-            if (delta.tool_calls) {
-              for (const tc of delta.tool_calls) {
-                const idx = tc.index ?? 0;
-                if (!toolCalls[idx]) toolCalls[idx] = { id: tc.id ?? '', name: tc.function?.name ?? '', args: '' };
-                if (tc.function?.name) toolCalls[idx].name = tc.function.name;
-                if (tc.function?.arguments) toolCalls[idx].args += tc.function.arguments;
+        switch (item.type) {
+          case 'message': {
+            const textContent = item.content?.find(
+              (c: { type: string }) => c.type === 'output_text'
+            );
+            if (textContent && 'text' in textContent) {
+              const newText = (textContent as { text: string }).text;
+              if (newText !== fullText) {
+                const delta = newText.slice(fullText.length);
+                fullText = newText;
+                this.emit('stream:delta', delta, fullText);
               }
             }
+            break;
           }
-        } else {
-          // Non-streaming fallback
-          const r = response as any;
-          accumulated = r?.choices?.[0]?.message?.content ?? '';
-        }
-
-        if (!toolCalls.length) {
-          fullText = accumulated;
-          break;
-        }
-
-        // Push assistant turn with tool calls
-        this.messages.push({
-          role: 'assistant',
-          content: accumulated || null,
-          tool_calls: toolCalls.map((tc) => ({
-            id: tc.id, type: 'function',
-            function: { name: tc.name, arguments: tc.args },
-          })),
-        });
-
-        // Execute tools, push results
-        for (const tc of toolCalls) {
-          let args: Record<string, unknown> = {};
-          try { args = JSON.parse(tc.args); } catch {}
-          this.emit('tool:call', tc.name, args);
-
-          const toolDef = this.config.tools.find((t) => t.name === tc.name);
-          let result: unknown = { error: `Tool '${tc.name}' not found` };
-          if (toolDef) {
-            try { result = await toolDef.execute(args); } catch (e) { result = { error: String(e) }; }
+          case 'function_call':
+            if (item.status === 'completed') {
+              this.emit('tool:call', item.name, JSON.parse(item.arguments || '{}'));
+            }
+            break;
+          case 'function_call_output':
+            this.emit('tool:result', item.callId, item.output);
+            break;
+          case 'reasoning': {
+            const reasoningText = item.content?.find(
+              (c: { type: string }) => c.type === 'reasoning_text'
+            );
+            if (reasoningText && 'text' in reasoningText) {
+              this.emit('reasoning:update', (reasoningText as { text: string }).text);
+            }
+            break;
           }
-
-          this.emit('tool:result', tc.name, result);
-          this.messages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(result) });
         }
       }
 
+      if (!fullText) {
+        fullText = await result.getText();
+      }
+
       this.emit('stream:end', fullText);
-      this.messages.push({ role: 'assistant', content: fullText });
-      this.emit('message:assistant', { role: 'assistant', content: fullText });
+      const assistantMessage: Message = { role: 'assistant', content: fullText };
+      this.messages.push(assistantMessage);
+      this.emit('message:assistant', assistantMessage);
+
       return fullText;
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
@@ -183,24 +152,26 @@ export class Agent extends EventEmitter<AgentEvents> {
     }
   }
 
-  // Send without streaming
+  // Send without streaming (simpler for programmatic use)
   async sendSync(content: string): Promise<string> {
-    this.messages.push({ role: 'user', content });
-    this.emit('message:user', { role: 'user', content });
+    const userMessage: Message = { role: 'user', content };
+    this.messages.push(userMessage);
+    this.emit('message:user', userMessage);
 
     try {
-      const response = await this.client.chat.send({
-        chatRequest: {
-          model: this.config.model,
-          messages: this.allMessages() as any,
-          stream: false,
-        },
+      const result = this.client.callModel({
+        model: this.config.model,
+        instructions: this.config.instructions,
+        input: this.messages.map((m) => ({ role: m.role, content: m.content })),
+        tools: this.config.tools.length > 0 ? this.config.tools : undefined,
+        stopWhen: stepCountIs(this.config.maxSteps),
       });
 
-      const r = response as any;
-      const fullText = r?.choices?.[0]?.message?.content ?? '';
-      this.messages.push({ role: 'assistant', content: fullText });
-      this.emit('message:assistant', { role: 'assistant', content: fullText });
+      const fullText = await result.getText();
+      const assistantMessage: Message = { role: 'assistant', content: fullText };
+      this.messages.push(assistantMessage);
+      this.emit('message:assistant', assistantMessage);
+
       return fullText;
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
