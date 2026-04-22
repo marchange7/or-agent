@@ -1,26 +1,28 @@
-import { OpenRouter } from '@openrouter/sdk';
-import { tool } from '@openrouter/sdk/lib/tool.js';
-import { stepCountIs } from '@openrouter/sdk/lib/stop-conditions.js';
-import type { Tool } from '@openrouter/sdk/lib/tool-types.js';
-import type { StreamableOutputItem } from '@openrouter/sdk/lib/stream-transformers.js';
+/**
+ * or-agent/src/agent.ts — SSE client for penny-brain POST /v1/agent/run?stream=true
+ *
+ * All agentic logic (tool execution, multi-step loop, model routing) lives in Rust.
+ * This module streams SSE events from penny-brain and re-emits them as typed JS events.
+ */
+
 import { EventEmitter } from 'eventemitter3';
-import { z } from 'zod';
 
-// Re-export for consumers
-export { tool };
-export type { Tool, StreamableOutputItem };
+// ── Types ─────────────────────────────────────────────────────────────
 
-// Message types
 export interface Message {
   role: 'user' | 'assistant' | 'system';
   content: string;
 }
 
-// Agent events for hooks (items-based streaming model)
+export interface StreamableOutputItem {
+  type: string;
+  [key: string]: unknown;
+}
+
 export interface AgentEvents {
   'message:user': (message: Message) => void;
   'message:assistant': (message: Message) => void;
-  'item:update': (item: StreamableOutputItem) => void;  // Replace items by their ID
+  'item:update': (item: StreamableOutputItem) => void;
   'stream:start': () => void;
   'stream:delta': (delta: string, accumulated: string) => void;
   'stream:end': (fullText: string) => void;
@@ -32,30 +34,39 @@ export interface AgentEvents {
   'thinking:end': () => void;
 }
 
-// Agent configuration
+export interface ToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description?: string;
+    parameters?: Record<string, unknown>;
+  };
+}
+
 export interface AgentConfig {
-  apiKey: string;
+  apiKey?: string;
+  baseUrl?: string;
   model?: string;
   instructions?: string;
-  tools?: Tool<z.ZodTypeAny, z.ZodTypeAny>[];
+  tools?: ToolDefinition[];
   maxSteps?: number;
 }
 
-// The Agent class — runs independently of any UI
+// ── Agent class ──────────────────────────────────────────────────────
+
 export class Agent extends EventEmitter<AgentEvents> {
-  private client: OpenRouter;
   private messages: Message[] = [];
-  private config: Required<Omit<AgentConfig, 'apiKey'>> & { apiKey: string };
+  private config: Required<Omit<AgentConfig, 'apiKey'>> & { apiKey?: string };
 
   constructor(config: AgentConfig) {
     super();
-    this.client = new OpenRouter({ apiKey: config.apiKey });
     this.config = {
       apiKey: config.apiKey,
-      model: config.model ?? 'openrouter/free',
+      baseUrl: config.baseUrl ?? (process.env.PENNY_BRAIN_URL ?? 'http://localhost:8000'),
+      model: config.model ?? (process.env.OPENROUTER_MODEL ?? 'openrouter/auto'),
       instructions: config.instructions ?? 'You are a helpful assistant.',
       tools: config.tools ?? [],
-      maxSteps: config.maxSteps ?? 5,
+      maxSteps: config.maxSteps ?? 10,
     };
   }
 
@@ -71,113 +82,183 @@ export class Agent extends EventEmitter<AgentEvents> {
     this.config.instructions = instructions;
   }
 
-  addTool(newTool: Tool<z.ZodTypeAny, z.ZodTypeAny>): void {
+  addTool(newTool: ToolDefinition): void {
     this.config.tools.push(newTool);
   }
 
-  // Send with items-based streaming (replace items by ID, don't accumulate)
+  /**
+   * Send a message and stream the SSE response from penny-brain.
+   * Returns the final assistant text.
+   */
   async send(content: string): Promise<string> {
     const userMessage: Message = { role: 'user', content };
     this.messages.push(userMessage);
     this.emit('message:user', userMessage);
     this.emit('thinking:start');
+    this.emit('stream:start');
+
+    let accumulated = '';
 
     try {
-      const result = this.client.callModel({
-        model: this.config.model,
+      const body = JSON.stringify({
+        message: content,
         instructions: this.config.instructions,
-        input: this.messages.map((m) => ({ role: m.role, content: m.content })),
-        tools: this.config.tools.length > 0 ? this.config.tools : undefined,
-        stopWhen: stepCountIs(this.config.maxSteps),
+        model: this.config.model,
+        max_steps: this.config.maxSteps,
       });
 
-      this.emit('stream:start');
-      let fullText = '';
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      };
+      if (this.config.apiKey) {
+        headers['Authorization'] = `Bearer ${this.config.apiKey}`;
+      }
 
-      // Items-based streaming: each item emitted with same ID, replace by ID not accumulate
-      for await (const item of result.getItemsStream()) {
-        this.emit('item:update', item);
+      const resp = await fetch(`${this.config.baseUrl}/v1/agent/run?stream=true`, {
+        method: 'POST',
+        headers,
+        body,
+      });
 
-        switch (item.type) {
-          case 'message': {
-            const textContent = item.content?.find(
-              (c: { type: string }) => c.type === 'output_text'
-            );
-            if (textContent && 'text' in textContent) {
-              const newText = (textContent as { text: string }).text;
-              if (newText !== fullText) {
-                const delta = newText.slice(fullText.length);
-                fullText = newText;
-                this.emit('stream:delta', delta, fullText);
-              }
+      if (!resp.ok || !resp.body) {
+        const errText = await resp.text().catch(() => '');
+        throw new Error(`penny-brain /v1/agent/run ${resp.status}: ${errText}`);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let currentEventType = '';
+
+      // eslint-disable-next-line no-constant-condition
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+
+        const lines = buf.split('\n');
+        // Keep the last incomplete line in the buffer
+        buf = lines.pop() ?? '';
+
+        for (const raw of lines) {
+          const line = raw.trimEnd();
+          if (line.startsWith('event:')) {
+            currentEventType = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            const data = line.slice(5).trim();
+            const delta = this.handleSseEvent(currentEventType, data);
+            if (delta) {
+              accumulated += delta;
+              this.emit('stream:delta', delta, accumulated);
             }
-            break;
-          }
-          case 'function_call':
-            if (item.status === 'completed') {
-              this.emit('tool:call', item.name, JSON.parse(item.arguments || '{}'));
-            }
-            break;
-          case 'function_call_output':
-            this.emit('tool:result', item.callId, item.output);
-            break;
-          case 'reasoning': {
-            const reasoningText = item.content?.find(
-              (c: { type: string }) => c.type === 'reasoning_text'
-            );
-            if (reasoningText && 'text' in reasoningText) {
-              this.emit('reasoning:update', (reasoningText as { text: string }).text);
-            }
-            break;
+          } else if (line === '') {
+            // blank line = end of one SSE event block; reset event type
+            currentEventType = '';
           }
         }
       }
-
-      if (!fullText) {
-        fullText = await result.getText();
-      }
-
-      this.emit('stream:end', fullText);
-      const assistantMessage: Message = { role: 'assistant', content: fullText };
-      this.messages.push(assistantMessage);
-      this.emit('message:assistant', assistantMessage);
-
-      return fullText;
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
       this.emit('error', error);
-      throw error;
-    } finally {
       this.emit('thinking:end');
+      throw error;
     }
+
+    this.emit('stream:end', accumulated);
+    const assistantMessage: Message = { role: 'assistant', content: accumulated };
+    this.messages.push(assistantMessage);
+    this.emit('message:assistant', assistantMessage);
+    this.emit('thinking:end');
+
+    return accumulated;
   }
 
-  // Send without streaming (simpler for programmatic use)
+  /**
+   * Parse and dispatch a single SSE event.
+   * Returns the delta text if this is a `delta` event, otherwise empty string.
+   */
+  private handleSseEvent(eventType: string, data: string): string {
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(data) as Record<string, unknown>;
+    } catch {
+      return '';
+    }
+
+    switch (eventType) {
+      case 'delta': {
+        return (payload['text'] as string) ?? '';
+      }
+      case 'tool_call': {
+        const name = (payload['name'] as string) ?? '';
+        const args = payload['args'] ?? {};
+        this.emit('tool:call', name, args);
+        break;
+      }
+      case 'tool_result': {
+        const name = (payload['name'] as string) ?? '';
+        const result = payload['result'] ?? {};
+        this.emit('tool:result', name, result);
+        break;
+      }
+      case 'thinking': {
+        const text = (payload['text'] as string) ?? '';
+        if (text) this.emit('reasoning:update', text);
+        break;
+      }
+      case 'done': {
+        // Final event — informational; consumers can listen to 'stream:end' instead.
+        break;
+      }
+      case 'error': {
+        const msg = (payload['error'] as string) ?? 'unknown server error';
+        this.emit('error', new Error(msg));
+        break;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * Non-streaming variant — calls stream=false endpoint for programmatic use.
+   */
   async sendSync(content: string): Promise<string> {
     const userMessage: Message = { role: 'user', content };
     this.messages.push(userMessage);
     this.emit('message:user', userMessage);
 
-    try {
-      const result = this.client.callModel({
-        model: this.config.model,
-        instructions: this.config.instructions,
-        input: this.messages.map((m) => ({ role: m.role, content: m.content })),
-        tools: this.config.tools.length > 0 ? this.config.tools : undefined,
-        stopWhen: stepCountIs(this.config.maxSteps),
-      });
-
-      const fullText = await result.getText();
-      const assistantMessage: Message = { role: 'assistant', content: fullText };
-      this.messages.push(assistantMessage);
-      this.emit('message:assistant', assistantMessage);
-
-      return fullText;
-    } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      this.emit('error', error);
-      throw error;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (this.config.apiKey) {
+      headers['Authorization'] = `Bearer ${this.config.apiKey}`;
     }
+
+    const resp = await fetch(`${this.config.baseUrl}/v1/agent/run`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        message: content,
+        instructions: this.config.instructions,
+        model: this.config.model,
+        max_steps: this.config.maxSteps,
+      }),
+    });
+
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`penny-brain /v1/agent/run ${resp.status}: ${errText}`);
+    }
+
+    const data = (await resp.json()) as { text: string };
+    const fullText = data.text ?? '';
+
+    const assistantMessage: Message = { role: 'assistant', content: fullText };
+    this.messages.push(assistantMessage);
+    this.emit('message:assistant', assistantMessage);
+
+    return fullText;
   }
 }
 
